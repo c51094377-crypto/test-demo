@@ -248,17 +248,96 @@
       'POSITION_LIGHTS_STEADYFLASH',
       'POSITION_LIGHTS_DIMBRT',
       'HYD_LEAK_TEST_RESET',
-      'FIRE_EXTGH_RESERVE'
+      'FIRE_EXTGH_RESERVE',
+      'BACKUP_HYD_PUMP'
+    ];
+
+    // 個別カスタム動作コントロール定義
+    // type: 'pingpong' (往復回転), 'cycle' (循環回転), 'button' (押し込み後復帰)
+    const CUSTOM_CONTROL_CONFIGS = [
+      {
+        name: 'WINDSHIELD_WIPER',
+        type: 'pingpong',
+        axis: 'y',
+        steps: [53, 0, -47.50, -90]
+      },
+      {
+        name: 'BLUE',
+        type: 'cycle',
+        axis: null, // 下部ボタンのスイッチ軸を使用（初期X）
+        steps: [30.80, 60.60, -15]
+      },
+      {
+        name: 'FORMTION_LT',
+        type: 'pingpong',
+        axis: 'y',
+        steps: [38.50, 64.52, 83.38, 53.89, 19.19, -12.04]
+      },
+      {
+        name: 'CONTR',
+        type: 'cycle',
+        axis: 'x',
+        steps: [-24.79, -49.70, 0]
+      },
+      {
+        name: 'ARMING',
+        type: 'cycle',
+        axis: 'x',
+        steps: [-24.79, -49.70, 0]
+      },
+      {
+        name: 'EMERG_REL_TEST',
+        type: 'button',
+        offsetY: -0.022
+      },
+      {
+        name: 'NO1_ENG_OVSP_TEST_B',
+        type: 'button',
+        offsetY: -0.022
+      },
+      {
+        name: 'NO1_ENG_OVSP_TEST_A',
+        type: 'button',
+        offsetY: -0.022
+      },
+      {
+        name: 'ENG_OVSP_TEST_B',
+        type: 'button',
+        offsetY: -0.022
+      },
+      {
+        name: 'No2_ENG_OVSP_TEST_A',
+        type: 'button',
+        offsetY: -0.022
+      }
     ];
 
     // Blenderエクスポート時のスペース置換（_）や大文字小文字ゆれも吸収して照合するマップ
     const normalizedTargetMap = new Map();
     THREE_WAY_SWITCH_NAMES.forEach((name) => {
-      normalizedTargetMap.set(name.toLowerCase(), name);
-      normalizedTargetMap.set(name.replace(/\s+/g, '_').toLowerCase(), name);
+      const cfg = {
+        label: name,
+        type: 'cycle',
+        axis: null,
+        steps: [0, -24, 24]
+      };
+      normalizedTargetMap.set(name.toLowerCase(), cfg);
+      normalizedTargetMap.set(name.replace(/\s+/g, '_').toLowerCase(), cfg);
     });
 
-    function matchSwitchName(objName) {
+    CUSTOM_CONTROL_CONFIGS.forEach((item) => {
+      const cfg = {
+        label: item.name,
+        type: item.type,
+        axis: item.axis || null,
+        steps: item.steps || [0],
+        offsetY: item.offsetY || 0
+      };
+      normalizedTargetMap.set(item.name.toLowerCase(), cfg);
+      normalizedTargetMap.set(item.name.replace(/\s+/g, '_').toLowerCase(), cfg);
+    });
+
+    function matchControlConfig(objName) {
       if (!objName) return null;
       const lower = objName.toLowerCase();
       if (normalizedTargetMap.has(lower)) return normalizedTargetMap.get(lower);
@@ -346,9 +425,8 @@
     // スイッチ操作・レイキャスト用状態変数
     const raycaster = new THREE.Raycaster();
     const pointerNDC = new THREE.Vector2();
-    // スイッチオブジェクトごとの状態管理: Map<THREE.Object3D, { label, baseQuat, stateIndex, currentDeg, targetDeg }>
+    // スイッチオブジェクトごとの状態管理
     const switchStates = new Map();
-    const ANGLE_STEPS = [0, -24, 24]; // 0: 初期(0°), 1: -24°, 2: +24°
     const AXES = ['x', 'y', 'z'];
     let axisIndex = 0; // 初期は X軸
 
@@ -372,15 +450,22 @@
       }, 6000);
     }
 
-    // スイッチに回転角度を反映（初期クォータニオン基準でローカル軸回転）
-    function applySwitchAngle(obj, state) {
-      const axisName = AXES[axisIndex];
+    // スイッチに回転角度または押し込み位置を反映
+    function applyControlTransform(obj, state) {
+      if (state.type === 'button') {
+        obj.position.y = state.basePos.y + state.currentOffsetY;
+        return;
+      }
+
+      const axisName = state.fixedAxis || AXES[axisIndex];
       const axisVec = new THREE.Vector3(
         axisName === 'x' ? 1 : 0,
         axisName === 'y' ? 1 : 0,
         axisName === 'z' ? 1 : 0
       );
-      const rad = THREE.MathUtils.degToRad(state.currentDeg);
+      // モデルの初期角度(steps[0])からの相対差分を適用（0°スタートのものはそのまま絶対角と一致）
+      const deltaDeg = state.currentDeg - state.steps[0];
+      const rad = THREE.MathUtils.degToRad(deltaDeg);
       const rotQuat = new THREE.Quaternion().setFromAxisAngle(axisVec, rad);
       obj.quaternion.copy(state.baseQuat).multiply(rotQuat);
     }
@@ -413,15 +498,48 @@
       return null;
     }
 
-    // スイッチを次の段階（0° -> -24° -> +24° -> 0°）へ切り替え
+    function formatStateLabel(state) {
+      if (state.type === 'button') {
+        return 'PUSH BUTTON';
+      }
+      const val = state.targetDeg;
+      const formatted = Number.isInteger(val) ? `${val}°` : `${val.toFixed(2)}°`;
+      if (state.stateIndex === 0) {
+        return `初期 (${formatted})`;
+      }
+      return val > 0 ? `+${formatted}` : formatted;
+    }
+
+    // スイッチ・ノブ・ボタンを次の段階へ切り替え
     function toggleSwitch(swObj) {
       const state = switchStates.get(swObj);
       if (!state) return;
-      state.stateIndex = (state.stateIndex + 1) % ANGLE_STEPS.length;
-      state.targetDeg = ANGLE_STEPS[state.stateIndex];
 
-      const degLabel = state.targetDeg === 0 ? '初期 (0°)' : `${state.targetDeg > 0 ? '+' : ''}${state.targetDeg}°`;
-      showSwitchHud(`${state.label} : ${degLabel}`, true);
+      if (state.type === 'button') {
+        state.targetOffsetY = state.offsetY;
+        state.buttonReleaseTimer = 10; // 数フレーム後に自動復帰
+        showSwitchHud(`${state.label} : PUSH`, true);
+        return;
+      }
+
+      if (state.type === 'pingpong') {
+        let nextIdx = state.stateIndex + state.direction;
+        if (nextIdx >= state.steps.length) {
+          state.direction = -1;
+          nextIdx = state.steps.length - 2;
+        } else if (nextIdx < 0) {
+          state.direction = 1;
+          nextIdx = 1;
+        }
+        state.stateIndex = nextIdx;
+        state.targetDeg = state.steps[state.stateIndex];
+      } else {
+        // 'cycle'
+        state.stateIndex = (state.stateIndex + 1) % state.steps.length;
+        state.targetDeg = state.steps[state.stateIndex];
+      }
+
+      showSwitchHud(`${state.label} : ${formatStateLabel(state)}`, true);
     }
 
     // 首振りモードと外観回転モードの切り替え
@@ -496,8 +614,7 @@
         if (hovered) {
           renderer.domElement.style.cursor = 'pointer';
           const st = switchStates.get(hovered);
-          const degLabel = st.targetDeg === 0 ? '初期 (0°)' : `${st.targetDeg > 0 ? '+' : ''}${st.targetDeg}°`;
-          switchHud.textContent = `操作可能: ${st.label} [${degLabel}]`;
+          switchHud.textContent = `操作可能: ${st.label} [${formatStateLabel(st)}]`;
           switchHud.style.display = 'block';
         } else {
           renderer.domElement.style.cursor = isLookAroundMode ? 'grab' : 'auto';
@@ -578,14 +695,23 @@
             if (obj.isCamera) {
               embeddedCameras.push(obj);
             }
-            const matchedLabel = matchSwitchName(obj.name);
-            if (matchedLabel) {
+            const cfg = matchControlConfig(obj.name);
+            if (cfg) {
               switchStates.set(obj, {
-                label: matchedLabel,
+                label: cfg.label,
+                type: cfg.type,
+                fixedAxis: cfg.axis,
+                steps: cfg.steps,
+                offsetY: cfg.offsetY,
                 baseQuat: obj.quaternion.clone(),
-                stateIndex: 0, // 初期 0°
-                currentDeg: 0,
-                targetDeg: 0
+                basePos: obj.position.clone(),
+                stateIndex: 0,
+                direction: 1,
+                currentDeg: cfg.steps[0],
+                targetDeg: cfg.steps[0],
+                currentOffsetY: 0,
+                targetOffsetY: 0,
+                buttonReleaseTimer: 0
               });
             }
           });
@@ -613,7 +739,7 @@
           cameraPanel.style.display = 'flex';
           emptyHint.style.display = 'none';
 
-          const swCountText = `スイッチ${switchStates.size}個認識`;
+          const swCountText = `操作パーツ${switchStates.size}個認識`;
 
           if (cockpitCamIndex !== -1) {
             cameraSelect.value = String(cockpitCamIndex);
@@ -662,9 +788,8 @@
     btnAxis.addEventListener('click', () => {
       axisIndex = (axisIndex + 1) % AXES.length;
       btnAxis.textContent = `スイッチ軸: ${AXES[axisIndex].toUpperCase()}`;
-      // 現在動いている全スイッチを新しい軸で再計算
       switchStates.forEach((state, obj) => {
-        applySwitchAngle(obj, state);
+        applyControlTransform(obj, state);
       });
     });
 
@@ -724,17 +849,34 @@
       renderer.setSize(window.innerWidth, window.innerHeight);
     });
 
-    // 描画ループ（スイッチのスムーズな回転アニメーションを含む）
+    // 描画ループ（スイッチ・ノブの回転およびボタンの押し込み復帰アニメーション）
     function animate() {
       requestAnimationFrame(animate);
 
       switchStates.forEach((state, obj) => {
+        if (state.type === 'button') {
+          if (state.buttonReleaseTimer > 0) {
+            state.buttonReleaseTimer -= 1;
+            if (state.buttonReleaseTimer === 0) {
+              state.targetOffsetY = 0;
+            }
+          }
+          if (Math.abs(state.targetOffsetY - state.currentOffsetY) > 0.0002) {
+            state.currentOffsetY += (state.targetOffsetY - state.currentOffsetY) * 0.35;
+            applyControlTransform(obj, state);
+          } else if (state.currentOffsetY !== state.targetOffsetY) {
+            state.currentOffsetY = state.targetOffsetY;
+            applyControlTransform(obj, state);
+          }
+          return;
+        }
+
         if (Math.abs(state.targetDeg - state.currentDeg) > 0.05) {
           state.currentDeg += (state.targetDeg - state.currentDeg) * 0.25;
-          applySwitchAngle(obj, state);
+          applyControlTransform(obj, state);
         } else if (state.currentDeg !== state.targetDeg) {
           state.currentDeg = state.targetDeg;
-          applySwitchAngle(obj, state);
+          applyControlTransform(obj, state);
         }
       });
 
