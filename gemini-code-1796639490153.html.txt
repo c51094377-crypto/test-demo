@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GLB 3D ビューアー（操縦席カメラ自動切替対応）</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body, html {
+      width: 100%; height: 100%; overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background-color: #1a1d24; color: #f0f4f8;
+    }
+    #canvas-container { width: 100%; height: 100%; display: block; }
+    
+    /* 上部コントロールバー */
+    .top-bar {
+      position: absolute; top: 16px; left: 16px; right: 16px;
+      display: flex; align-items: center; gap: 12px;
+      pointer-events: none; z-index: 10;
+    }
+    .btn {
+      pointer-events: auto;
+      background: #2b313e; color: #fff;
+      border: 1px solid #454e61; border-radius: 8px;
+      padding: 10px 16px; font-size: 14px; font-weight: 600;
+      cursor: pointer; transition: background 0.2s, transform 0.1s;
+      display: inline-flex; align-items: center; gap: 6px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+    }
+    .btn:hover { background: #3b4354; }
+    .btn:active { transform: scale(0.98); }
+    .btn-primary { background: #2563eb; border-color: #3b82f6; }
+    .btn-primary:hover { background: #1d4ed8; }
+    .btn.active { background: #059669; border-color: #10b981; }
+
+    #file-info {
+      pointer-events: auto;
+      background: rgba(26, 29, 36, 0.85);
+      padding: 8px 14px; border-radius: 8px;
+      font-size: 13px; color: #cbd5e1;
+      border: 1px solid #334155;
+      backdrop-filter: blur(4px);
+    }
+
+    /* エラー・通知バナー */
+    #status-banner {
+      position: absolute; top: 70px; left: 16px;
+      background: rgba(220, 38, 38, 0.9); color: #fff;
+      padding: 10px 16px; border-radius: 8px;
+      font-size: 13px; display: none; z-index: 20;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+    }
+    #status-banner.info {
+      background: rgba(16, 185, 129, 0.9);
+    }
+
+    /* 下部ツールバー */
+    .bottom-bar {
+      position: absolute; bottom: 20px; left: 50%;
+      transform: translateX(-50%);
+      display: flex; flex-wrap: wrap; justify-content: center; gap: 8px;
+      pointer-events: none; z-index: 10;
+    }
+
+    /* ドラッグ＆ドロップ案内 */
+    #drop-overlay {
+      position: absolute; inset: 0;
+      background: rgba(37, 99, 235, 0.25);
+      border: 4px dashed #60a5fa;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 24px; font-weight: bold; color: #fff;
+      pointer-events: none; opacity: 0; transition: opacity 0.2s;
+      z-index: 30;
+    }
+    #drop-overlay.visible { opacity: 1; }
+
+    #empty-hint {
+      position: absolute; top: 50%; left: 50%;
+      transform: translate(-50%, -50%);
+      text-align: center; pointer-events: none;
+      color: #94a3b8;
+    }
+    #empty-hint p { margin-top: 8px; font-size: 14px; }
+    input[type="file"] { display: none; }
+  </style>
+
+  <!-- Three.js と GLTFLoader / OrbitControls をCDNから読み込み -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+
+  <div id="canvas-container"></div>
+
+  <div class="top-bar">
+    <label class="btn btn-primary" for="file-input">📁 GLBファイルを選択</label>
+    <input type="file" id="file-input" accept=".glb,.gltf">
+    <div id="file-info">ファイル未選択</div>
+  </div>
+
+  <div id="status-banner"></div>
+
+  <div id="empty-hint">
+    <h2>GLB 3D ビューアー</h2>
+    <p>左上のボタンからファイルを選択するか、ここに .glb ファイルをドラッグ＆ドロップしてください</p>
+  </div>
+
+  <div class="bottom-bar">
+    <button class="btn" id="btn-cockpit" style="display:none;">🎥 操縦席カメラ</button>
+    <button class="btn" id="btn-reset">🔄 全体視点にリセット</button>
+    <button class="btn active" id="btn-grid">🌐 グリッド</button>
+    <button class="btn" id="btn-wireframe">🕸️ ワイヤーフレーム</button>
+    <button class="btn" id="btn-rotate">🔁 自動回転</button>
+    <button class="btn" id="btn-bg">🎨 背景切替</button>
+  </div>
+
+  <div id="drop-overlay">ここにGLBファイルをドロップ</div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+    // シーン・レンダラー初期化
+    const container = document.getElementById('canvas-container');
+    const scene = new THREE.Scene();
+    const bgColors = [0x1a1d24, 0x0f172a, 0xe2e8f0, 0x000000];
+    let bgIndex = 0;
+    scene.background = new THREE.Color(bgColors[bgIndex]);
+
+    const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.01, 2000);
+    camera.position.set(3, 2, 5);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.1;
+    container.appendChild(renderer.domElement);
+
+    // カメラ操作
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.05;
+
+    // ライティング
+    const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1.5);
+    hemiLight.position.set(0, 20, 0);
+    scene.add(hemiLight);
+
+    const dirLight = new THREE.DirectionalLight(0xffffff, 2.0);
+    dirLight.position.set(5, 10, 7.5);
+    scene.add(dirLight);
+
+    const backLight = new THREE.DirectionalLight(0xffffff, 0.8);
+    backLight.position.set(-5, 5, -5);
+    scene.add(backLight);
+
+    // グリッド
+    const gridHelper = new THREE.GridHelper(20, 20, 0x475569, 0x334155);
+    scene.add(gridHelper);
+
+    // 状態変数
+    let currentModel = null;
+    let cockpitCamera = null;
+    let defaultCameraState = { pos: new THREE.Vector3(3, 2, 5), target: new THREE.Vector3(0, 0, 0) };
+    let isWireframe = false;
+    let isAutoRotate = false;
+
+    const statusBanner = document.getElementById('status-banner');
+    const fileInfo = document.getElementById('file-info');
+    const emptyHint = document.getElementById('empty-hint');
+    const btnCockpit = document.getElementById('btn-cockpit');
+
+    function showBanner(msg, isError = false) {
+      statusBanner.textContent = msg;
+      statusBanner.className = isError ? '' : 'info';
+      statusBanner.style.display = 'block';
+      clearTimeout(statusBanner._timer);
+      statusBanner._timer = setTimeout(() => {
+        statusBanner.style.display = 'none';
+      }, 5000);
+    }
+
+    // カメラをモデル内の「操縦席」カメラの位置・向きに合わせる関数
+    function switchToCockpitCamera() {
+      if (!cockpitCamera || !currentModel) return;
+      currentModel.updateMatrixWorld(true);
+
+      const worldPos = new THREE.Vector3();
+      const worldQuat = new THREE.Quaternion();
+      cockpitCamera.getWorldPosition(worldPos);
+      cockpitCamera.getWorldQuaternion(worldQuat);
+
+      // カメラの視線方向（Three.jsのカメラはローカル -Z 方向を向く）
+      const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(worldQuat).normalize();
+      const targetPos = worldPos.clone().add(forward.multiplyScalar(1.0));
+
+      camera.position.copy(worldPos);
+      if (cockpitCamera.isPerspectiveCamera && cockpitCamera.fov) {
+        camera.fov = cockpitCamera.fov;
+        camera.updateProjectionMatrix();
+      }
+      controls.target.copy(targetPos);
+      controls.update();
+
+      showBanner('カメラを「操縦席」に切り替えました', false);
+    }
+
+    // 全体表示視点へリセットする関数
+    function resetToOverviewCamera() {
+      camera.fov = 45;
+      camera.updateProjectionMatrix();
+      camera.position.copy(defaultCameraState.pos);
+      controls.target.copy(defaultCameraState.target);
+      controls.update();
+    }
+
+    // GLB読み込み処理
+    const loader = new GLTFLoader();
+
+    function loadGLBFile(file) {
+      if (!file) return;
+      const ext = file.name.split('.').pop().toLowerCase();
+      if (ext !== 'glb' && ext !== 'gltf') {
+        showBanner('エラー: .glb または .gltf ファイルを選択してください。', true);
+        return;
+      }
+
+      fileInfo.textContent = `読み込み中: ${file.name}...`;
+      const url = URL.createObjectURL(file);
+
+      loader.load(
+        url,
+        (gltf) => {
+          URL.revokeObjectURL(url);
+
+          // 既存モデル削除
+          if (currentModel) {
+            scene.remove(currentModel);
+            currentModel = null;
+          }
+          cockpitCamera = null;
+          btnCockpit.style.display = 'none';
+
+          const model = gltf.scene;
+          currentModel = model;
+
+          // バウンディングボックス計算と中央・床面合わせ
+          const box = new THREE.Box3().setFromObject(model);
+          const size = box.getSize(new THREE.Vector3());
+          const center = box.getCenter(new THREE.Vector3());
+
+          const maxDim = Math.max(size.x, size.y, size.z);
+          const scale = maxDim > 0 ? 4.0 / maxDim : 1.0;
+          model.scale.setScalar(scale);
+
+          // スケール後の再計算
+          const scaledBox = new THREE.Box3().setFromObject(model);
+          const scaledCenter = scaledBox.getCenter(new THREE.Vector3());
+          model.position.x -= scaledCenter.x;
+          model.position.z -= scaledCenter.z;
+          model.position.y -= scaledBox.min.y;
+
+          // ワイヤーフレーム状態の反映
+          model.traverse((child) => {
+            if (child.isMesh && child.material) {
+              const mats = Array.isArray(child.material) ? child.material : [child.material];
+              mats.forEach(m => m.wireframe = isWireframe);
+            }
+          });
+
+          scene.add(model);
+          emptyHint.style.display = 'none';
+          fileInfo.textContent = `表示中: ${file.name}`;
+
+          // 全体表示用のデフォルトカメラ位置を保存
+          const finalBox = new THREE.Box3().setFromObject(model);
+          const finalCenter = finalBox.getCenter(new THREE.Vector3());
+          defaultCameraState.pos.set(finalCenter.x + 4, finalCenter.y + 2.5, finalCenter.z + 5);
+          defaultCameraState.target.copy(finalCenter);
+
+          // モデル内の「操縦席」という名前のカメラを検索（gltf.cameras およびシーン内のオブジェクト両方を確認）
+          let foundCam = null;
+          if (gltf.cameras && gltf.cameras.length > 0) {
+            foundCam = gltf.cameras.find(c => c.name && c.name.includes('操縦席'));
+          }
+          if (!foundCam) {
+            model.traverse((obj) => {
+              if (!foundCam && obj.name && obj.name.includes('操縦席')) {
+                foundCam = obj;
+              }
+            });
+          }
+
+          if (foundCam) {
+            cockpitCamera = foundCam;
+            btnCockpit.style.display = 'inline-flex';
+            switchToCockpitCamera();
+          } else {
+            resetToOverviewCamera();
+            showBanner('モデルを読み込みました（「操縦席」カメラは見つからなかったため全体表示にします）', false);
+          }
+        },
+        undefined,
+        (err) => {
+          URL.revokeObjectURL(url);
+          fileInfo.textContent = '読み込み失敗';
+          showBanner(`読み込みエラー: ${err.message || 'ファイルが破損している可能性があります'}`, true);
+        }
+      );
+    }
+
+    // ファイル選択イベント
+    document.getElementById('file-input').addEventListener('change', (e) => {
+      if (e.target.files.length > 0) {
+        loadGLBFile(e.target.files[0]);
+      }
+    });
+
+    // ドラッグ＆ドロップイベント
+    const dropOverlay = document.getElementById('drop-overlay');
+    window.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropOverlay.classList.add('visible');
+    });
+    window.addEventListener('dragleave', (e) => {
+      if (e.relatedTarget === null) {
+        dropOverlay.classList.remove('visible');
+      }
+    });
+    window.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropOverlay.classList.remove('visible');
+      if (e.dataTransfer.files.length > 0) {
+        loadGLBFile(e.dataTransfer.files[0]);
+      }
+    });
+
+    // ボタン操作
+    btnCockpit.addEventListener('click', switchToCockpitCamera);
+    document.getElementById('btn-reset').addEventListener('click', resetToOverviewCamera);
+
+    const btnGrid = document.getElementById('btn-grid');
+    btnGrid.addEventListener('click', () => {
+      gridHelper.visible = !gridHelper.visible;
+      btnGrid.classList.toggle('active', gridHelper.visible);
+    });
+
+    const btnWireframe = document.getElementById('btn-wireframe');
+    btnWireframe.addEventListener('click', () => {
+      isWireframe = !isWireframe;
+      btnWireframe.classList.toggle('active', isWireframe);
+      if (currentModel) {
+        currentModel.traverse((child) => {
+          if (child.isMesh && child.material) {
+            const mats = Array.isArray(child.material) ? child.material : [child.material];
+            mats.forEach(m => m.wireframe = isWireframe);
+          }
+        });
+      }
+    });
+
+    const btnRotate = document.getElementById('btn-rotate');
+    btnRotate.addEventListener('click', () => {
+      isAutoRotate = !isAutoRotate;
+      controls.autoRotate = isAutoRotate;
+      btnRotate.classList.toggle('active', isAutoRotate);
+    });
+
+    document.getElementById('btn-bg').addEventListener('click', () => {
+      bgIndex = (bgIndex + 1) % bgColors.length;
+      scene.background = new THREE.Color(bgColors[bgIndex]);
+    });
+
+    // リサイズ対応
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // 描画ループ
+    function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+    animate();
+  </script>
+</body>
+</html>
