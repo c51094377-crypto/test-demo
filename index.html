@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GLB 3D ビューアー（操縦席カメラ・首振り視点対応）</title>
+  <title>GLB 3D ビューアー（操縦席カメラ・首振り・コックピットスイッチ操作）</title>
   <style>
     * {
       box-sizing: border-box;
@@ -86,6 +86,21 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    #switch-hud {
+      position: absolute;
+      top: 70px;
+      left: 16px;
+      background: rgba(16, 185, 129, 0.92);
+      color: #ffffff;
+      padding: 6px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      z-index: 15;
+      pointer-events: none;
+      display: none;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+    }
     #error-banner {
       display: none;
       position: absolute;
@@ -141,7 +156,7 @@
       transform: translateX(-50%);
       z-index: 10;
       pointer-events: none;
-      max-width: 95vw;
+      max-width: 96vw;
     }
     #toolbar-bottom .panel {
       flex-wrap: wrap;
@@ -156,7 +171,6 @@
       color: #6ee7b7;
     }
   </style>
-  <!-- Three.js と GLTFLoader を CDN から読み込み（ローカルサーバー不要） -->
   <script type="importmap">
     {
       "imports": {
@@ -181,18 +195,20 @@
       </div>
     </div>
 
+    <div id="switch-hud"></div>
     <div id="error-banner"></div>
 
     <div id="empty-hint">
       <h2>GLB / GLTF 3D ビューアー</h2>
-      <p>左上の「GLBを選択」ボタンを押すか、ここにファイルをドラッグ＆ドロップしてください。<br>「操縦席」という名前のカメラがあれば自動で切り替わります。</p>
+      <p>左上の「GLBを選択」ボタンを押すか、ここにファイルをドラッグ＆ドロップしてください。<br>「操縦席」カメラへの自動切替と、コックピットスイッチのタップ操作に対応しています。</p>
     </div>
 
     <div id="drop-overlay">ここにGLBファイルをドロップ</div>
 
     <div id="toolbar-bottom">
       <div class="panel">
-        <button id="btn-look-mode" class="active" title="その場から首を回すように見渡します">視点: 首振り（操縦席）</button>
+        <button id="btn-look-mode" class="active">視点: 首振り（操縦席）</button>
+        <button id="btn-axis" title="スイッチの回転する軸（X / Y / Z）を切り替えます">スイッチ軸: X</button>
         <button id="btn-reset">正面に戻る</button>
         <button id="btn-grid" class="active">グリッド</button>
         <button id="btn-wireframe">ワイヤーフレーム</button>
@@ -206,9 +222,55 @@
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
+    // 操作対象の3段階スイッチメッシュ名リスト（初期 0° -> -24° -> +24°）
+    const THREE_WAY_SWITCH_NAMES = [
+      'battery Switch',
+      'APU_TEST',
+      'NO1TEST',
+      'APU_CONTR',
+      'EXT_PWR_RESET',
+      'NO2_TEST',
+      'NORM',
+      'ENG_ANTI-ICE_NO1',
+      'ENG_ANTI-ICE_NO2',
+      'WINDSHIELD_COPILOT',
+      'ANTI-ICE_PILOT',
+      'PITOT_HEAT',
+      'VENT_BLOWER',
+      'HEATER',
+      'AIR_SOURCE_HEATSTART_ENGINE',
+      'FUEL_PUMP_APU_BOST',
+      'CABIN_DOME_LT',
+      'CARGO_HOOK_LT',
+      'NAV_LTS',
+      'ANTICOLLISION_LIGHTS_DAYNIGHT',
+      'ANTICOLLISION_LIGHTS_UPPERLOWER',
+      'POSITION_LIGHTS_STEADYFLASH',
+      'POSITION_LIGHTS_DIMBRT',
+      'HYD_LEAK_TEST_RESET',
+      'FIRE_EXTGH_RESERVE'
+    ];
+
+    // Blenderエクスポート時のスペース置換（_）や大文字小文字ゆれも吸収して照合するマップ
+    const normalizedTargetMap = new Map();
+    THREE_WAY_SWITCH_NAMES.forEach((name) => {
+      normalizedTargetMap.set(name.toLowerCase(), name);
+      normalizedTargetMap.set(name.replace(/\s+/g, '_').toLowerCase(), name);
+    });
+
+    function matchSwitchName(objName) {
+      if (!objName) return null;
+      const lower = objName.toLowerCase();
+      if (normalizedTargetMap.has(lower)) return normalizedTargetMap.get(lower);
+      const underscored = lower.replace(/\s+/g, '_');
+      if (normalizedTargetMap.has(underscored)) return normalizedTargetMap.get(underscored);
+      return null;
+    }
+
     const container = document.getElementById('canvas-container');
     const fileInput = document.getElementById('file-input');
     const statusText = document.getElementById('status-text');
+    const switchHud = document.getElementById('switch-hud');
     const errorBanner = document.getElementById('error-banner');
     const emptyHint = document.getElementById('empty-hint');
     const dropOverlay = document.getElementById('drop-overlay');
@@ -217,6 +279,7 @@
     const modeBadge = document.getElementById('mode-badge');
 
     const btnLookMode = document.getElementById('btn-look-mode');
+    const btnAxis = document.getElementById('btn-axis');
     const btnReset = document.getElementById('btn-reset');
     const btnGrid = document.getElementById('btn-grid');
     const btnWireframe = document.getElementById('btn-wireframe');
@@ -243,7 +306,7 @@
     let activeCamera = defaultCamera;
     let embeddedCameras = [];
 
-    // ライト設定（コックピット内部も見えるように環境光をしっかり配置）
+    // ライト設定
     const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444455, 1.6);
     hemiLight.position.set(0, 20, 0);
     scene.add(hemiLight);
@@ -252,31 +315,54 @@
     dirLight.position.set(5, 10, 7);
     scene.add(dirLight);
 
-    const innerLight = new THREE.PointLight(0xffffff, 0.8, 10);
+    const innerLight = new THREE.PointLight(0xffffff, 0.9, 10);
     scene.add(innerLight);
 
     // グリッド
     const gridHelper = new THREE.GridHelper(10, 20, 0x4b5563, 0x2d333f);
     scene.add(gridHelper);
 
-    // 外観確認用の OrbitControls（首振りモードOFF時に使用）
+    // 外観確認用の OrbitControls
     const orbitControls = new OrbitControls(defaultCamera, renderer.domElement);
     orbitControls.enableDamping = true;
     orbitControls.dampingFactor = 0.06;
     orbitControls.enabled = false;
 
-    // 首振り視点（一人称ルックアラウンド）用の状態変数
+    // 首振り視点用の状態変数
     let isLookAroundMode = true;
     let isDragging = false;
+    let downPointerX = 0;
+    let downPointerY = 0;
     let prevPointerX = 0;
     let prevPointerY = 0;
-    let yaw = 0;   // 左右の首振り角（ラジアン）
-    let pitch = 0; // 上下の首振り角（ラジアン）
-    let baseQuaternion = new THREE.Quaternion(); // カメラの初期正面姿勢
+    let yaw = 0;
+    let pitch = 0;
+    let baseQuaternion = new THREE.Quaternion();
     let baseFov = 50;
 
     let currentModel = null;
     let isWireframe = false;
+
+    // スイッチ操作・レイキャスト用状態変数
+    const raycaster = new THREE.Raycaster();
+    const pointerNDC = new THREE.Vector2();
+    // スイッチオブジェクトごとの状態管理: Map<THREE.Object3D, { label, baseQuat, stateIndex, currentDeg, targetDeg }>
+    const switchStates = new Map();
+    const ANGLE_STEPS = [0, -24, 24]; // 0: 初期(0°), 1: -24°, 2: +24°
+    const AXES = ['x', 'y', 'z'];
+    let axisIndex = 0; // 初期は X軸
+
+    let hudTimeout = null;
+    function showSwitchHud(text, autoHide = true) {
+      switchHud.textContent = text;
+      switchHud.style.display = 'block';
+      if (hudTimeout) clearTimeout(hudTimeout);
+      if (autoHide) {
+        hudTimeout = setTimeout(() => {
+          switchHud.style.display = 'none';
+        }, 2200);
+      }
+    }
 
     function showError(msg) {
       errorBanner.textContent = msg;
@@ -284,6 +370,58 @@
       setTimeout(() => {
         errorBanner.style.display = 'none';
       }, 6000);
+    }
+
+    // スイッチに回転角度を反映（初期クォータニオン基準でローカル軸回転）
+    function applySwitchAngle(obj, state) {
+      const axisName = AXES[axisIndex];
+      const axisVec = new THREE.Vector3(
+        axisName === 'x' ? 1 : 0,
+        axisName === 'y' ? 1 : 0,
+        axisName === 'z' ? 1 : 0
+      );
+      const rad = THREE.MathUtils.degToRad(state.currentDeg);
+      const rotQuat = new THREE.Quaternion().setFromAxisAngle(axisVec, rad);
+      obj.quaternion.copy(state.baseQuat).multiply(rotQuat);
+    }
+
+    // クリック/タップされたオブジェクトから操作対象スイッチを特定する
+    function findInteractiveSwitchFromHit(hitObject) {
+      let curr = hitObject;
+      while (curr) {
+        if (switchStates.has(curr)) {
+          return curr;
+        }
+        curr = curr.parent;
+      }
+      return null;
+    }
+
+    // レイキャストでポインター下のスイッチを取得
+    function getHoveredSwitch(clientX, clientY) {
+      if (!currentModel || switchStates.size === 0) return null;
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointerNDC.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNDC.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+      raycaster.setFromCamera(pointerNDC, activeCamera);
+      const intersects = raycaster.intersectObject(currentModel, true);
+      for (let i = 0; i < intersects.length; i++) {
+        const sw = findInteractiveSwitchFromHit(intersects[i].object);
+        if (sw) return sw;
+      }
+      return null;
+    }
+
+    // スイッチを次の段階（0° -> -24° -> +24° -> 0°）へ切り替え
+    function toggleSwitch(swObj) {
+      const state = switchStates.get(swObj);
+      if (!state) return;
+      state.stateIndex = (state.stateIndex + 1) % ANGLE_STEPS.length;
+      state.targetDeg = ANGLE_STEPS[state.stateIndex];
+
+      const degLabel = state.targetDeg === 0 ? '初期 (0°)' : `${state.targetDeg > 0 ? '+' : ''}${state.targetDeg}°`;
+      showSwitchHud(`${state.label} : ${degLabel}`, true);
     }
 
     // 首振りモードと外観回転モードの切り替え
@@ -297,7 +435,6 @@
         modeBadge.style.display = 'inline-block';
       } else {
         orbitControls.object = activeCamera;
-        // カメラの少し前方を注視点にする
         const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(activeCamera.quaternion);
         orbitControls.target.copy(activeCamera.position).add(forward.multiplyScalar(2));
         orbitControls.enabled = true;
@@ -308,7 +445,6 @@
       }
     }
 
-    // カメラの初期姿勢を基準として首振り角度を適用
     function applyLookRotation() {
       if (!isLookAroundMode) return;
       const euler = new THREE.Euler(pitch, yaw, 0, 'YXZ');
@@ -316,7 +452,6 @@
       activeCamera.quaternion.copy(baseQuaternion).multiply(offsetQuat);
     }
 
-    // 指定したカメラに切り替える
     function switchCamera(index) {
       if (index === -1 || !embeddedCameras[index]) {
         activeCamera = defaultCamera;
@@ -327,14 +462,12 @@
       activeCamera.aspect = window.innerWidth / window.innerHeight;
       activeCamera.updateProjectionMatrix();
 
-      // カメラのワールド姿勢を取得して首振りの基準（正面）にする
       activeCamera.updateMatrixWorld(true);
       baseQuaternion.copy(activeCamera.getWorldQuaternion(new THREE.Quaternion()));
       baseFov = activeCamera.fov || 50;
       yaw = 0;
       pitch = 0;
 
-      // カメラ位置に補助ライトを追従（暗いコックピット内でも見えるように）
       const worldPos = activeCamera.getWorldPosition(new THREE.Vector3());
       innerLight.position.copy(worldPos);
 
@@ -345,38 +478,65 @@
       }
     }
 
-    // マウス・タッチによる首振り操作
+    // ポインター操作（首振りドラッグ & タップでのスイッチ切り替え）
     renderer.domElement.addEventListener('pointerdown', (e) => {
-      if (!isLookAroundMode) return;
-      isDragging = true;
+      downPointerX = e.clientX;
+      downPointerY = e.clientY;
       prevPointerX = e.clientX;
       prevPointerY = e.clientY;
+      if (isLookAroundMode) {
+        isDragging = true;
+      }
     });
 
     window.addEventListener('pointermove', (e) => {
+      // ホバー時のカーソルとスイッチ名プレビュー
+      if (!isDragging && e.target === renderer.domElement) {
+        const hovered = getHoveredSwitch(e.clientX, e.clientY);
+        if (hovered) {
+          renderer.domElement.style.cursor = 'pointer';
+          const st = switchStates.get(hovered);
+          const degLabel = st.targetDeg === 0 ? '初期 (0°)' : `${st.targetDeg > 0 ? '+' : ''}${st.targetDeg}°`;
+          switchHud.textContent = `操作可能: ${st.label} [${degLabel}]`;
+          switchHud.style.display = 'block';
+        } else {
+          renderer.domElement.style.cursor = isLookAroundMode ? 'grab' : 'auto';
+          if (!hudTimeout) {
+            switchHud.style.display = 'none';
+          }
+        }
+      }
+
       if (!isLookAroundMode || !isDragging) return;
       const deltaX = e.clientX - prevPointerX;
       const deltaY = e.clientY - prevPointerY;
       prevPointerX = e.clientX;
       prevPointerY = e.clientY;
 
-      // ドラッグ方向に合わせて自然に首を回す感度設定
       const sensitivity = 0.0035 * (activeCamera.fov / 50);
       yaw += deltaX * sensitivity;
       pitch += deltaY * sensitivity;
 
-      // 首が真上・真下を超えて一回転しないように制限（上下約85度）
       const maxPitch = Math.PI * 0.47;
       pitch = Math.max(-maxPitch, Math.min(maxPitch, pitch));
 
       applyLookRotation();
     });
 
-    window.addEventListener('pointerup', () => {
+    window.addEventListener('pointerup', (e) => {
+      const moveDist = Math.hypot(e.clientX - downPointerX, e.clientY - downPointerY);
       isDragging = false;
+
+      // 移動量が6px未満なら「タップ / クリック」と判定してスイッチ操作
+      if (moveDist < 6 && e.target === renderer.domElement) {
+        const clickedSwitch = getHoveredSwitch(e.clientX, e.clientY);
+        if (clickedSwitch) {
+          toggleSwitch(clickedSwitch);
+        }
+      }
     });
 
-    // ホイールでズーム（視野角調整：身を乗り出す感覚）
+    // ホイールでズーム
     renderer.domElement.addEventListener('wheel', (e) => {
       if (!isLookAroundMode) return;
       e.preventDefault();
@@ -406,16 +566,27 @@
           if (currentModel) {
             scene.remove(currentModel);
           }
+          switchStates.clear();
 
           currentModel = gltf.scene;
           scene.add(currentModel);
           currentModel.updateMatrixWorld(true);
 
-          // モデル内の全カメラを収集
+          // モデル内の全カメラと操作対象スイッチを収集
           embeddedCameras = [];
           currentModel.traverse((obj) => {
             if (obj.isCamera) {
               embeddedCameras.push(obj);
+            }
+            const matchedLabel = matchSwitchName(obj.name);
+            if (matchedLabel) {
+              switchStates.set(obj, {
+                label: matchedLabel,
+                baseQuat: obj.quaternion.clone(),
+                stateIndex: 0, // 初期 0°
+                currentDeg: 0,
+                targetDeg: 0
+              });
             }
           });
 
@@ -434,7 +605,6 @@
             opt.textContent = camName;
             cameraSelect.appendChild(opt);
 
-            // 名前に「操縦席」が含まれるカメラを検索
             if (cockpitCamIndex === -1 && camName.includes('操縦席')) {
               cockpitCamIndex = idx;
             }
@@ -443,14 +613,14 @@
           cameraPanel.style.display = 'flex';
           emptyHint.style.display = 'none';
 
+          const swCountText = `スイッチ${switchStates.size}個認識`;
+
           if (cockpitCamIndex !== -1) {
-            // 「操縦席」カメラが見つかった場合：自動で切り替えて首振りモードにする
             cameraSelect.value = String(cockpitCamIndex);
             setLookAroundMode(true);
             switchCamera(cockpitCamIndex);
-            statusText.textContent = `${file.name}（操縦席カメラに自動切替）`;
+            statusText.textContent = `${file.name}（操縦席カメラ / ${swCountText}）`;
           } else {
-            // 見つからない場合：モデル全体が見やすい位置にデフォルトカメラを配置
             const box = new THREE.Box3().setFromObject(currentModel);
             const center = box.getCenter(new THREE.Vector3());
             const size = box.getSize(new THREE.Vector3());
@@ -461,11 +631,7 @@
             cameraSelect.value = '-1';
             switchCamera(-1);
 
-            if (embeddedCameras.length > 0) {
-              statusText.textContent = `${file.name}（「操縦席」カメラなし・他${embeddedCameras.length}個検出）`;
-            } else {
-              statusText.textContent = `${file.name}（カメラ未内蔵・全体表示）`;
-            }
+            statusText.textContent = `${file.name}（${swCountText}）`;
           }
         },
         undefined,
@@ -477,7 +643,7 @@
       );
     }
 
-    // イベントリスナー
+    // ボタンイベント
     fileInput.addEventListener('change', (e) => {
       if (e.target.files && e.target.files[0]) {
         loadGLBFile(e.target.files[0]);
@@ -490,6 +656,16 @@
 
     btnLookMode.addEventListener('click', () => {
       setLookAroundMode(!isLookAroundMode);
+    });
+
+    // スイッチの回転軸（X / Y / Z）切替
+    btnAxis.addEventListener('click', () => {
+      axisIndex = (axisIndex + 1) % AXES.length;
+      btnAxis.textContent = `スイッチ軸: ${AXES[axisIndex].toUpperCase()}`;
+      // 現在動いている全スイッチを新しい軸で再計算
+      switchStates.forEach((state, obj) => {
+        applySwitchAngle(obj, state);
+      });
     });
 
     btnReset.addEventListener('click', () => {
@@ -548,9 +724,20 @@
       renderer.setSize(window.innerWidth, window.innerHeight);
     });
 
-    // 描画ループ
+    // 描画ループ（スイッチのスムーズな回転アニメーションを含む）
     function animate() {
       requestAnimationFrame(animate);
+
+      switchStates.forEach((state, obj) => {
+        if (Math.abs(state.targetDeg - state.currentDeg) > 0.05) {
+          state.currentDeg += (state.targetDeg - state.currentDeg) * 0.25;
+          applySwitchAngle(obj, state);
+        } else if (state.currentDeg !== state.targetDeg) {
+          state.currentDeg = state.targetDeg;
+          applySwitchAngle(obj, state);
+        }
+      });
+
       if (!isLookAroundMode && orbitControls.enabled) {
         orbitControls.update();
       }
