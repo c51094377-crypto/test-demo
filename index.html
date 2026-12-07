@@ -3,15 +3,22 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>GLB 3D ビューアー（操縦席カメラ自動切替対応）</title>
+  <title>GLB 3D ビューアー（操縦席・首振り視点操作）</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body, html {
       width: 100%; height: 100%; overflow: hidden;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background-color: #1a1d24; color: #f0f4f8;
+      user-select: none;
     }
-    #canvas-container { width: 100%; height: 100%; display: block; }
+    #canvas-container {
+      width: 100%; height: 100%; display: block;
+      cursor: grab;
+    }
+    #canvas-container:active {
+      cursor: grabbing;
+    }
     
     /* 上部コントロールバー */
     .top-bar {
@@ -85,7 +92,7 @@
     input[type="file"] { display: none; }
   </style>
 
-  <!-- Three.js と GLTFLoader / OrbitControls をCDNから読み込み -->
+  <!-- Three.js と GLTFLoader をCDNから読み込み -->
   <script type="importmap">
     {
       "imports": {
@@ -108,16 +115,16 @@
   <div id="status-banner"></div>
 
   <div id="empty-hint">
-    <h2>GLB 3D ビューアー</h2>
+    <h2>GLB 3D ビューアー（首振り視点）</h2>
     <p>左上のボタンからファイルを選択するか、ここに .glb ファイルをドラッグ＆ドロップしてください</p>
+    <p>ドラッグで首を回すように周囲を見渡せます</p>
   </div>
 
   <div class="bottom-bar">
     <button class="btn" id="btn-cockpit" style="display:none;">🎥 操縦席カメラ</button>
-    <button class="btn" id="btn-reset">🔄 全体視点にリセット</button>
+    <button class="btn" id="btn-reset">🔄 正面・全体リセット</button>
     <button class="btn active" id="btn-grid">🌐 グリッド</button>
     <button class="btn" id="btn-wireframe">🕸️ ワイヤーフレーム</button>
-    <button class="btn" id="btn-rotate">🔁 自動回転</button>
     <button class="btn" id="btn-bg">🎨 背景切替</button>
   </div>
 
@@ -125,7 +132,6 @@
 
   <script type="module">
     import * as THREE from 'three';
-    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
     import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
     // シーン・レンダラー初期化
@@ -135,8 +141,11 @@
     let bgIndex = 0;
     scene.background = new THREE.Color(bgColors[bgIndex]);
 
-    const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.01, 2000);
-    camera.position.set(3, 2, 5);
+    // ニアクリップを小さく設定して操縦席内の計器などが欠けないようにする
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.005, 2000);
+    camera.position.set(0, 1.6, 5);
+    // 首振り操作用の回転順序（YXZ: 水平回転→上下回転で傾きを防ぐ）
+    camera.rotation.order = 'YXZ';
 
     const renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setSize(window.innerWidth, window.innerHeight);
@@ -145,11 +154,6 @@
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.1;
     container.appendChild(renderer.domElement);
-
-    // カメラ操作
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.05;
 
     // ライティング
     const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1.5);
@@ -168,12 +172,77 @@
     const gridHelper = new THREE.GridHelper(20, 20, 0x475569, 0x334155);
     scene.add(gridHelper);
 
-    // 状態変数
+    // ==========================================
+    // 首を回すような視点操作（一人称ルック）制御
+    // ==========================================
+    let yaw = 0;          // 左右の首振り角度（ラジアン）
+    let pitch = 0;        // 上下の首振り角度（ラジアン）
+    let targetYaw = 0;
+    let targetPitch = 0;
+    let isDragging = false;
+    let prevPointerX = 0;
+    let prevPointerY = 0;
+
+    const MAX_PITCH = Math.PI / 2 - 0.02; // 真上・真下で反転しないよう制限
+    const LOOK_SENSITIVITY = 0.003;
+
+    function updateCameraOrientationImmediate() {
+      yaw = targetYaw;
+      pitch = targetPitch;
+      camera.rotation.set(pitch, yaw, 0, 'YXZ');
+    }
+
+    // マウス・タッチドラッグで首を振る
+    renderer.domElement.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      isDragging = true;
+      prevPointerX = e.clientX;
+      prevPointerY = e.clientY;
+      renderer.domElement.setPointerCapture(e.pointerId);
+    });
+
+    renderer.domElement.addEventListener('pointermove', (e) => {
+      if (!isDragging) return;
+      const deltaX = e.clientX - prevPointerX;
+      const deltaY = e.clientY - prevPointerY;
+      prevPointerX = e.clientX;
+      prevPointerY = e.clientY;
+
+      // ドラッグした方向に視線（首）を動かす
+      targetYaw += deltaX * LOOK_SENSITIVITY;
+      targetPitch += deltaY * LOOK_SENSITIVITY;
+      targetPitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, targetPitch));
+    });
+
+    function endDrag(e) {
+      if (!isDragging) return;
+      isDragging = false;
+      if (e.pointerId !== undefined) {
+        try { renderer.domElement.releasePointerCapture(e.pointerId); } catch (_) {}
+      }
+    }
+    renderer.domElement.addEventListener('pointerup', endDrag);
+    renderer.domElement.addEventListener('pointercancel', endDrag);
+
+    // マウスホイールで視野角（ズーム）調整（位置は動かさない）
+    renderer.domElement.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      camera.fov = Math.max(20, Math.min(100, camera.fov + e.deltaY * 0.03));
+      camera.updateProjectionMatrix();
+    }, { passive: false });
+
+    // ==========================================
+    // モデル・カメラ管理
+    // ==========================================
     let currentModel = null;
     let cockpitCamera = null;
-    let defaultCameraState = { pos: new THREE.Vector3(3, 2, 5), target: new THREE.Vector3(0, 0, 0) };
+    let defaultCameraState = {
+      pos: new THREE.Vector3(0, 1.8, 5.5),
+      yaw: 0,
+      pitch: -0.15,
+      fov: 60
+    };
     let isWireframe = false;
-    let isAutoRotate = false;
 
     const statusBanner = document.getElementById('status-banner');
     const fileInfo = document.getElementById('file-info');
@@ -190,7 +259,7 @@
       }, 5000);
     }
 
-    // カメラをモデル内の「操縦席」カメラの位置・向きに合わせる関数
+    // カメラ位置を「操縦席」カメラに固定し、その正面を向く
     function switchToCockpitCamera() {
       if (!cockpitCamera || !currentModel) return;
       currentModel.updateMatrixWorld(true);
@@ -200,28 +269,33 @@
       cockpitCamera.getWorldPosition(worldPos);
       cockpitCamera.getWorldQuaternion(worldQuat);
 
-      // カメラの視線方向（Three.jsのカメラはローカル -Z 方向を向く）
-      const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(worldQuat).normalize();
-      const targetPos = worldPos.clone().add(forward.multiplyScalar(1.0));
-
+      // カメラの位置を操縦席に固定
       camera.position.copy(worldPos);
+
+      // 操縦席カメラの向きから YXZ オイラー角（yaw, pitch）を抽出
+      const euler = new THREE.Euler().setFromQuaternion(worldQuat, 'YXZ');
+      targetYaw = euler.y;
+      targetPitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, euler.x));
+      updateCameraOrientationImmediate();
+
       if (cockpitCamera.isPerspectiveCamera && cockpitCamera.fov) {
         camera.fov = cockpitCamera.fov;
-        camera.updateProjectionMatrix();
+      } else {
+        camera.fov = 65;
       }
-      controls.target.copy(targetPos);
-      controls.update();
+      camera.updateProjectionMatrix();
 
-      showBanner('カメラを「操縦席」に切り替えました', false);
+      showBanner('カメラを「操縦席」に切り替えました（ドラッグで首を振って見渡せます）', false);
     }
 
-    // 全体表示視点へリセットする関数
+    // 全体視点へリセット
     function resetToOverviewCamera() {
-      camera.fov = 45;
-      camera.updateProjectionMatrix();
       camera.position.copy(defaultCameraState.pos);
-      controls.target.copy(defaultCameraState.target);
-      controls.update();
+      camera.fov = defaultCameraState.fov;
+      camera.updateProjectionMatrix();
+      targetYaw = defaultCameraState.yaw;
+      targetPitch = defaultCameraState.pitch;
+      updateCameraOrientationImmediate();
     }
 
     // GLB読み込み処理
@@ -243,7 +317,6 @@
         (gltf) => {
           URL.revokeObjectURL(url);
 
-          // 既存モデル削除
           if (currentModel) {
             scene.remove(currentModel);
             currentModel = null;
@@ -257,20 +330,16 @@
           // バウンディングボックス計算と中央・床面合わせ
           const box = new THREE.Box3().setFromObject(model);
           const size = box.getSize(new THREE.Vector3());
-          const center = box.getCenter(new THREE.Vector3());
-
           const maxDim = Math.max(size.x, size.y, size.z);
           const scale = maxDim > 0 ? 4.0 / maxDim : 1.0;
           model.scale.setScalar(scale);
 
-          // スケール後の再計算
           const scaledBox = new THREE.Box3().setFromObject(model);
           const scaledCenter = scaledBox.getCenter(new THREE.Vector3());
           model.position.x -= scaledCenter.x;
           model.position.z -= scaledCenter.z;
           model.position.y -= scaledBox.min.y;
 
-          // ワイヤーフレーム状態の反映
           model.traverse((child) => {
             if (child.isMesh && child.material) {
               const mats = Array.isArray(child.material) ? child.material : [child.material];
@@ -282,13 +351,15 @@
           emptyHint.style.display = 'none';
           fileInfo.textContent = `表示中: ${file.name}`;
 
-          // 全体表示用のデフォルトカメラ位置を保存
+          // 全体表示用のデフォルトカメラ設定
           const finalBox = new THREE.Box3().setFromObject(model);
           const finalCenter = finalBox.getCenter(new THREE.Vector3());
-          defaultCameraState.pos.set(finalCenter.x + 4, finalCenter.y + 2.5, finalCenter.z + 5);
-          defaultCameraState.target.copy(finalCenter);
+          defaultCameraState.pos.set(finalCenter.x, finalCenter.y + 1.2, finalCenter.z + 5.5);
+          defaultCameraState.yaw = 0;
+          defaultCameraState.pitch = -0.18;
+          defaultCameraState.fov = 60;
 
-          // モデル内の「操縦席」という名前のカメラを検索（gltf.cameras およびシーン内のオブジェクト両方を確認）
+          // モデル内の「操縦席」という名前のカメラを検索
           let foundCam = null;
           if (gltf.cameras && gltf.cameras.length > 0) {
             foundCam = gltf.cameras.find(c => c.name && c.name.includes('操縦席'));
@@ -307,7 +378,7 @@
             switchToCockpitCamera();
           } else {
             resetToOverviewCamera();
-            showBanner('モデルを読み込みました（「操縦席」カメラは見つからなかったため全体表示にします）', false);
+            showBanner('モデルを読み込みました（「操縦席」カメラが見つからないため全体位置から見渡せます）', false);
           }
         },
         undefined,
@@ -319,14 +390,14 @@
       );
     }
 
-    // ファイル選択イベント
+    // ファイル選択
     document.getElementById('file-input').addEventListener('change', (e) => {
       if (e.target.files.length > 0) {
         loadGLBFile(e.target.files[0]);
       }
     });
 
-    // ドラッグ＆ドロップイベント
+    // ドラッグ＆ドロップ
     const dropOverlay = document.getElementById('drop-overlay');
     window.addEventListener('dragover', (e) => {
       e.preventDefault();
@@ -347,7 +418,13 @@
 
     // ボタン操作
     btnCockpit.addEventListener('click', switchToCockpitCamera);
-    document.getElementById('btn-reset').addEventListener('click', resetToOverviewCamera);
+    document.getElementById('btn-reset').addEventListener('click', () => {
+      if (cockpitCamera) {
+        switchToCockpitCamera();
+      } else {
+        resetToOverviewCamera();
+      }
+    });
 
     const btnGrid = document.getElementById('btn-grid');
     btnGrid.addEventListener('click', () => {
@@ -369,13 +446,6 @@
       }
     });
 
-    const btnRotate = document.getElementById('btn-rotate');
-    btnRotate.addEventListener('click', () => {
-      isAutoRotate = !isAutoRotate;
-      controls.autoRotate = isAutoRotate;
-      btnRotate.classList.toggle('active', isAutoRotate);
-    });
-
     document.getElementById('btn-bg').addEventListener('click', () => {
       bgIndex = (bgIndex + 1) % bgColors.length;
       scene.background = new THREE.Color(bgColors[bgIndex]);
@@ -388,10 +458,12 @@
       renderer.setSize(window.innerWidth, window.innerHeight);
     });
 
-    // 描画ループ
+    // 描画ループ（滑らかな首振り補間）
     function animate() {
       requestAnimationFrame(animate);
-      controls.update();
+      yaw += (targetYaw - yaw) * 0.2;
+      pitch += (targetPitch - pitch) * 0.2;
+      camera.rotation.set(pitch, yaw, 0, 'YXZ');
       renderer.render(scene, camera);
     }
     animate();
