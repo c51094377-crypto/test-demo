@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GLB 3D ビューアー（操縦席カメラ・首振り・コックピットスイッチ操作）</title>
+  <title>GLB 3D ビューアー（操縦席カメラ・首振り・コックピットスイッチ操作・エンジン始動）</title>
   <style>
     * {
       box-sizing: border-box;
@@ -85,6 +85,13 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+    #seq-panel {
+      display: none;
+      font-size: 12px;
+      color: #fde68a;
+      border-color: rgba(245, 158, 11, 0.45);
+      background: rgba(30, 34, 42, 0.9);
     }
     #switch-hud {
       position: absolute;
@@ -193,6 +200,9 @@
         <select id="camera-select"></select>
         <span id="mode-badge">首振り視点</span>
       </div>
+      <div class="panel" id="seq-panel">
+        <span id="seq-status-text">始動待機: battery Switch をON (-24°)</span>
+      </div>
     </div>
 
     <div id="switch-hud"></div>
@@ -200,7 +210,7 @@
 
     <div id="empty-hint">
       <h2>GLB / GLTF 3D ビューアー</h2>
-      <p>左上の「GLBを選択」ボタンを押すか、ここにファイルをドラッグ＆ドロップしてください。<br>「操縦席」カメラへの自動切替と、コックピットスイッチのタップ操作に対応しています。</p>
+      <p>左上の「GLBを選択」ボタンを押すか、ここにファイルをドラッグ＆ドロップしてください。<br>「操縦席」カメラへの自動切替と、コックピットスイッチのタップ操作・エンジン始動に対応しています。</p>
     </div>
 
     <div id="drop-overlay">ここにGLBファイルをドロップ</div>
@@ -253,7 +263,7 @@
     ];
 
     // 個別カスタム動作コントロール定義
-    // type: 'pingpong' (往復回転), 'cycle' (循環回転), 'button' (押し込み後復帰)
+    // type: 'pingpong' (往復回転), 'cycle' (循環回転), 'button' (押し込み後復帰), 'seq_lever' (手順連動レバー), 'seq_button' (手順連動ボタン)
     const CUSTOM_CONTROL_CONFIGS = [
       {
         name: 'WINDSHIELD_WIPER',
@@ -309,6 +319,51 @@
         name: 'No2_ENG_OVSP_TEST_A',
         type: 'button',
         offsetY: -0.022
+      },
+      // エンジン始動手順用コントロール（L側・R側）
+      {
+        name: 'L燃料ポンプレバー',
+        type: 'seq_lever',
+        axis: 'x',
+        steps: [0, -63.72],
+        duration: 1.0, // 1秒かけて回す
+        seqRole: 'L_FUEL'
+      },
+      {
+        name: 'L engine starter',
+        type: 'seq_button',
+        offsetY: -0.022,
+        seqRole: 'L_STARTER'
+      },
+      {
+        name: 'L engine throttle',
+        type: 'seq_lever',
+        axis: 'x',
+        steps: [0, -17.05],
+        duration: 0.6,
+        seqRole: 'L_THROTTLE'
+      },
+      {
+        name: 'R燃料ポンプレバー',
+        type: 'seq_lever',
+        axis: 'x',
+        steps: [0, -63.72],
+        duration: 1.0, // 1秒かけて回す
+        seqRole: 'R_FUEL'
+      },
+      {
+        name: 'R engine starter',
+        type: 'seq_button',
+        offsetY: -0.022,
+        seqRole: 'R_STARTER'
+      },
+      {
+        name: 'R engine throttle',
+        type: 'seq_lever',
+        axis: 'x',
+        steps: [0, -17.05],
+        duration: 0.6,
+        seqRole: 'R_THROTTLE'
       }
     ];
 
@@ -319,7 +374,9 @@
         label: name,
         type: 'cycle',
         axis: null,
-        steps: [0, -24, 24]
+        steps: [0, -24, 24],
+        duration: 0,
+        seqRole: null
       };
       normalizedTargetMap.set(name.toLowerCase(), cfg);
       normalizedTargetMap.set(name.replace(/\s+/g, '_').toLowerCase(), cfg);
@@ -331,7 +388,9 @@
         type: item.type,
         axis: item.axis || null,
         steps: item.steps || [0],
-        offsetY: item.offsetY || 0
+        offsetY: item.offsetY || 0,
+        duration: item.duration || 0,
+        seqRole: item.seqRole || null
       };
       normalizedTargetMap.set(item.name.toLowerCase(), cfg);
       normalizedTargetMap.set(item.name.replace(/\s+/g, '_').toLowerCase(), cfg);
@@ -349,6 +408,8 @@
     const container = document.getElementById('canvas-container');
     const fileInput = document.getElementById('file-input');
     const statusText = document.getElementById('status-text');
+    const seqPanel = document.getElementById('seq-panel');
+    const seqStatusText = document.getElementById('seq-status-text');
     const switchHud = document.getElementById('switch-hud');
     const errorBanner = document.getElementById('error-banner');
     const emptyHint = document.getElementById('empty-hint');
@@ -425,10 +486,119 @@
     // スイッチ操作・レイキャスト用状態変数
     const raycaster = new THREE.Raycaster();
     const pointerNDC = new THREE.Vector2();
-    // スイッチオブジェクトごとの状態管理
     const switchStates = new Map();
     const AXES = ['x', 'y', 'z'];
     let axisIndex = 0; // 初期は X軸
+
+    // エンジン始動シーケンス＆ローター回転管理
+    const seqState = {
+      batteryOn: false,
+      apuTestOn: false,
+      no1TestOn: false,
+      no2TestOn: false,
+      apuContrOn: false,
+      lFuelDone: false,
+      lStarterDone: false,
+      lThrottleIdle: false,
+      rFuelDone: false,
+      rStarterDone: false,
+      rThrottleIdle: false,
+      rotorSpinning: false,
+      rotorElapsed: 0 // ローター回転開始からの経過秒数（65秒かけて 1010 deg/s に到達）
+    };
+
+    const ROTOR_MAX_DEG_PER_SEC = 1010; // 最終的に1秒で1010°回転
+    const ROTOR_SPINUP_DURATION = 65.0; // 1010°/sに到達するまでの時間（少なくとも1分 = 65秒）
+    let mainRotorObj = null;
+    let tailRotorObj = null;
+
+    function resetSequenceState() {
+      seqState.batteryOn = false;
+      seqState.apuTestOn = false;
+      seqState.no1TestOn = false;
+      seqState.no2TestOn = false;
+      seqState.apuContrOn = false;
+      seqState.lFuelDone = false;
+      seqState.lStarterDone = false;
+      seqState.lThrottleIdle = false;
+      seqState.rFuelDone = false;
+      seqState.rStarterDone = false;
+      seqState.rThrottleIdle = false;
+      seqState.rotorSpinning = false;
+      seqState.rotorElapsed = 0;
+      mainRotorObj = null;
+      tailRotorObj = null;
+    }
+
+    function updateSequenceStatus() {
+      // スイッチの現在状態を確認
+      switchStates.forEach((st) => {
+        const key = st.label.toLowerCase().replace(/\s+/g, '_');
+        if (key === 'battery_switch') {
+          seqState.batteryOn = (st.targetDeg === -24);
+        } else if (key === 'apu_test') {
+          seqState.apuTestOn = (st.targetDeg === -24);
+        } else if (key === 'no1test') {
+          seqState.no1TestOn = (st.targetDeg === -24);
+        } else if (key === 'no2_test') {
+          seqState.no2TestOn = (st.targetDeg === -24);
+        } else if (key === 'apu_contr') {
+          seqState.apuContrOn = (st.targetDeg === -24);
+        }
+      });
+
+      // 左右両方のスロットルがアイドル位置(-17.05°)に入ったらローター回転開始
+      if (seqState.lThrottleIdle && seqState.rThrottleIdle && !seqState.rotorSpinning) {
+        seqState.rotorSpinning = true;
+        seqState.rotorElapsed = 0;
+        showSwitchHud('左右エンジン アイドル到達！ローター回転開始', true);
+      }
+
+      if (seqState.rotorSpinning) {
+        const pct = Math.min(100, Math.round((seqState.rotorElapsed / ROTOR_SPINUP_DURATION) * 100));
+        const curDegPerSec = Math.round(ROTOR_MAX_DEG_PER_SEC * Math.min(1, seqState.rotorElapsed / ROTOR_SPINUP_DURATION));
+        seqStatusText.textContent = `ローター回転中: ${curDegPerSec}°/秒 (${pct}%)`;
+        return;
+      }
+
+      if (!seqState.batteryOn) {
+        seqStatusText.textContent = '手順1: battery Switch をON (-24°)';
+        return;
+      }
+
+      if (!seqState.apuTestOn || !seqState.no1TestOn || !seqState.no2TestOn) {
+        const rem = [];
+        if (!seqState.apuTestOn) rem.push('APU_TEST');
+        if (!seqState.no1TestOn) rem.push('NO1TEST');
+        if (!seqState.no2TestOn) rem.push('NO2_TEST');
+        seqStatusText.textContent = `手順2: ${rem.join(', ')} をON (-24°)`;
+        return;
+      }
+
+      if (!seqState.apuContrOn) {
+        seqStatusText.textContent = '手順3: APU_CONTR をON (-24°)';
+        return;
+      }
+
+      // L / R エンジン始動ガイド
+      const lStatus = seqState.lThrottleIdle
+        ? 'L完了'
+        : !seqState.lFuelDone
+          ? 'L燃料ポンプレバー'
+          : !seqState.lStarterDone
+            ? 'L engine starter'
+            : 'L engine throttle';
+
+      const rStatus = seqState.rThrottleIdle
+        ? 'R完了'
+        : !seqState.rFuelDone
+          ? 'R燃料ポンプレバー'
+          : !seqState.rStarterDone
+            ? 'R engine starter'
+            : 'R engine throttle';
+
+      seqStatusText.textContent = `手順4 (L/R順自由): [${lStatus}] / [${rStatus}]`;
+    }
 
     let hudTimeout = null;
     function showSwitchHud(text, autoHide = true) {
@@ -452,7 +622,7 @@
 
     // スイッチに回転角度または押し込み位置を反映
     function applyControlTransform(obj, state) {
-      if (state.type === 'button') {
+      if (state.type === 'button' || state.type === 'seq_button') {
         obj.position.y = state.basePos.y + state.currentOffsetY;
         return;
       }
@@ -463,7 +633,6 @@
         axisName === 'y' ? 1 : 0,
         axisName === 'z' ? 1 : 0
       );
-      // モデルの初期角度(steps[0])からの相対差分を適用（0°スタートのものはそのまま絶対角と一致）
       const deltaDeg = state.currentDeg - state.steps[0];
       const rad = THREE.MathUtils.degToRad(deltaDeg);
       const rotQuat = new THREE.Quaternion().setFromAxisAngle(axisVec, rad);
@@ -499,7 +668,7 @@
     }
 
     function formatStateLabel(state) {
-      if (state.type === 'button') {
+      if (state.type === 'button' || state.type === 'seq_button') {
         return 'PUSH BUTTON';
       }
       const val = state.targetDeg;
@@ -510,14 +679,136 @@
       return val > 0 ? `+${formatted}` : formatted;
     }
 
+    // 手順連動パーツの操作可否チェックと実行
+    function handleSequenceControl(state) {
+      const readyForEngines =
+        seqState.batteryOn &&
+        seqState.apuTestOn &&
+        seqState.no1TestOn &&
+        seqState.no2TestOn &&
+        seqState.apuContrOn;
+
+      if (!readyForEngines) {
+        showSwitchHud('先に battery Switch → TEST各種 → APU_CONTR をON(-24°)にしてください', true);
+        return;
+      }
+
+      if (state.seqRole === 'L_FUEL') {
+        if (seqState.lFuelDone) {
+          showSwitchHud('L燃料ポンプレバー は既にONです', true);
+          return;
+        }
+        state.stateIndex = 1;
+        state.animStartDeg = state.currentDeg;
+        state.targetDeg = state.steps[1]; // -63.72°
+        state.animDuration = state.duration; // 1.0秒かけて回す
+        state.animElapsed = 0;
+        state.isTimedAnimating = true;
+        seqState.lFuelDone = true;
+        showSwitchHud('L燃料ポンプレバー : 1秒かけて X -63.72° へ回転', true);
+        updateSequenceStatus();
+        return;
+      }
+
+      if (state.seqRole === 'L_STARTER') {
+        if (!seqState.lFuelDone) {
+          showSwitchHud('先に L燃料ポンプレバー を回してください', true);
+          return;
+        }
+        state.targetOffsetY = state.offsetY;
+        state.buttonReleaseTimer = 10;
+        seqState.lStarterDone = true;
+        showSwitchHud('L engine starter : PUSH', true);
+        updateSequenceStatus();
+        return;
+      }
+
+      if (state.seqRole === 'L_THROTTLE') {
+        if (!seqState.lStarterDone) {
+          showSwitchHud('先に L engine starter を押してください', true);
+          return;
+        }
+        if (seqState.lThrottleIdle) {
+          showSwitchHud('L engine throttle はアイドル位置(X -17.05°)です', true);
+          return;
+        }
+        state.stateIndex = 1;
+        state.animStartDeg = state.currentDeg;
+        state.targetDeg = state.steps[1]; // -17.05°
+        state.animDuration = state.duration;
+        state.animElapsed = 0;
+        state.isTimedAnimating = true;
+        seqState.lThrottleIdle = true;
+        showSwitchHud('L engine throttle : X -17.05° (アイドル)', true);
+        updateSequenceStatus();
+        return;
+      }
+
+      if (state.seqRole === 'R_FUEL') {
+        if (seqState.rFuelDone) {
+          showSwitchHud('R燃料ポンプレバー は既にONです', true);
+          return;
+        }
+        state.stateIndex = 1;
+        state.animStartDeg = state.currentDeg;
+        state.targetDeg = state.steps[1]; // -63.72°
+        state.animDuration = state.duration; // 1.0秒かけて回す
+        state.animElapsed = 0;
+        state.isTimedAnimating = true;
+        seqState.rFuelDone = true;
+        showSwitchHud('R燃料ポンプレバー : 1秒かけて X -63.72° へ回転', true);
+        updateSequenceStatus();
+        return;
+      }
+
+      if (state.seqRole === 'R_STARTER') {
+        if (!seqState.rFuelDone) {
+          showSwitchHud('先に R燃料ポンプレバー を回してください', true);
+          return;
+        }
+        state.targetOffsetY = state.offsetY;
+        state.buttonReleaseTimer = 10;
+        seqState.rStarterDone = true;
+        showSwitchHud('R engine starter : PUSH', true);
+        updateSequenceStatus();
+        return;
+      }
+
+      if (state.seqRole === 'R_THROTTLE') {
+        if (!seqState.rStarterDone) {
+          showSwitchHud('先に R engine starter を押してください', true);
+          return;
+        }
+        if (seqState.rThrottleIdle) {
+          showSwitchHud('R engine throttle はアイドル位置(X -17.05°)です', true);
+          return;
+        }
+        state.stateIndex = 1;
+        state.animStartDeg = state.currentDeg;
+        state.targetDeg = state.steps[1]; // -17.05°
+        state.animDuration = state.duration;
+        state.animElapsed = 0;
+        state.isTimedAnimating = true;
+        seqState.rThrottleIdle = true;
+        showSwitchHud('R engine throttle : X -17.05° (アイドル)', true);
+        updateSequenceStatus();
+        return;
+      }
+    }
+
     // スイッチ・ノブ・ボタンを次の段階へ切り替え
     function toggleSwitch(swObj) {
       const state = switchStates.get(swObj);
       if (!state) return;
 
+      if (state.type === 'seq_lever' || state.type === 'seq_button') {
+        handleSequenceControl(state);
+        return;
+      }
+
       if (state.type === 'button') {
         state.targetOffsetY = state.offsetY;
-        state.buttonReleaseTimer = 10; // 数フレーム後に自動復帰
+        state.buttonReleaseTimer = 10;
         showSwitchHud(`${state.label} : PUSH`, true);
         return;
       }
@@ -540,6 +831,7 @@
       }
 
       showSwitchHud(`${state.label} : ${formatStateLabel(state)}`, true);
+      updateSequenceStatus();
     }
 
     // 首振りモードと外観回転モードの切り替え
@@ -608,7 +900,6 @@
     });
 
     window.addEventListener('pointermove', (e) => {
-      // ホバー時のカーソルとスイッチ名プレビュー
       if (!isDragging && e.target === renderer.domElement) {
         const hovered = getHoveredSwitch(e.clientX, e.clientY);
         if (hovered) {
@@ -644,7 +935,6 @@
       const moveDist = Math.hypot(e.clientX - downPointerX, e.clientY - downPointerY);
       isDragging = false;
 
-      // 移動量が6px未満なら「タップ / クリック」と判定してスイッチ操作
       if (moveDist < 6 && e.target === renderer.domElement) {
         const clickedSwitch = getHoveredSwitch(e.clientX, e.clientY);
         if (clickedSwitch) {
@@ -684,17 +974,27 @@
             scene.remove(currentModel);
           }
           switchStates.clear();
+          resetSequenceState();
 
           currentModel = gltf.scene;
           scene.add(currentModel);
           currentModel.updateMatrixWorld(true);
 
-          // モデル内の全カメラと操作対象スイッチを収集
+          // モデル内の全カメラ、操作対象スイッチ、ローターグループを収集
           embeddedCameras = [];
           currentModel.traverse((obj) => {
             if (obj.isCamera) {
               embeddedCameras.push(obj);
             }
+
+            // ローターグループの検索（「メインローター」「テールローター」）
+            if (obj.name === 'メインローター' || obj.name.includes('メインローター')) {
+              if (!mainRotorObj) mainRotorObj = obj;
+            }
+            if (obj.name === 'テールローター' || obj.name.includes('テールローター')) {
+              if (!tailRotorObj) tailRotorObj = obj;
+            }
+
             const cfg = matchControlConfig(obj.name);
             if (cfg) {
               switchStates.set(obj, {
@@ -703,12 +1003,18 @@
                 fixedAxis: cfg.axis,
                 steps: cfg.steps,
                 offsetY: cfg.offsetY,
+                duration: cfg.duration,
+                seqRole: cfg.seqRole,
                 baseQuat: obj.quaternion.clone(),
                 basePos: obj.position.clone(),
                 stateIndex: 0,
                 direction: 1,
                 currentDeg: cfg.steps[0],
                 targetDeg: cfg.steps[0],
+                animStartDeg: cfg.steps[0],
+                animDuration: 0,
+                animElapsed: 0,
+                isTimedAnimating: false,
                 currentOffsetY: 0,
                 targetOffsetY: 0,
                 buttonReleaseTimer: 0
@@ -737,7 +1043,9 @@
           });
 
           cameraPanel.style.display = 'flex';
+          seqPanel.style.display = 'flex';
           emptyHint.style.display = 'none';
+          updateSequenceStatus();
 
           const swCountText = `操作パーツ${switchStates.size}個認識`;
 
@@ -784,7 +1092,6 @@
       setLookAroundMode(!isLookAroundMode);
     });
 
-    // スイッチの回転軸（X / Y / Z）切替
     btnAxis.addEventListener('click', () => {
       axisIndex = (axisIndex + 1) % AXES.length;
       btnAxis.textContent = `スイッチ軸: ${AXES[axisIndex].toUpperCase()}`;
@@ -849,12 +1156,17 @@
       renderer.setSize(window.innerWidth, window.innerHeight);
     });
 
-    // 描画ループ（スイッチ・ノブの回転およびボタンの押し込み復帰アニメーション）
-    function animate() {
+    // 描画ループ（スイッチ・レバー・ボタン・ローター回転のアニメーション）
+    let lastFrameTime = performance.now();
+    let lastHudUpdate = 0;
+
+    function animate(now) {
       requestAnimationFrame(animate);
+      const dt = Math.min(0.1, (now - lastFrameTime) / 1000);
+      lastFrameTime = now;
 
       switchStates.forEach((state, obj) => {
-        if (state.type === 'button') {
+        if (state.type === 'button' || state.type === 'seq_button') {
           if (state.buttonReleaseTimer > 0) {
             state.buttonReleaseTimer -= 1;
             if (state.buttonReleaseTimer === 0) {
@@ -871,6 +1183,19 @@
           return;
         }
 
+        // 1秒かけて回すなど時間指定アニメーション
+        if (state.isTimedAnimating) {
+          state.animElapsed += dt;
+          const t = Math.min(1, state.animElapsed / state.animDuration);
+          state.currentDeg = state.animStartDeg + (state.targetDeg - state.animStartDeg) * t;
+          applyControlTransform(obj, state);
+          if (t >= 1) {
+            state.currentDeg = state.targetDeg;
+            state.isTimedAnimating = false;
+          }
+          return;
+        }
+
         if (Math.abs(state.targetDeg - state.currentDeg) > 0.05) {
           state.currentDeg += (state.targetDeg - state.currentDeg) * 0.25;
           applyControlTransform(obj, state);
@@ -880,12 +1205,34 @@
         }
       });
 
+      // メインローター（+Y）およびテールローター（-Z）のスピンアップ回転
+      if (seqState.rotorSpinning) {
+        seqState.rotorElapsed += dt;
+        // 65秒（1分以上）かけて 0 -> 1010 deg/s まで滑らかに加速（イーズイン・アウト）
+        const progress = Math.min(1, seqState.rotorElapsed / ROTOR_SPINUP_DURATION);
+        const eased = progress * progress * (3 - 2 * progress);
+        const currentDegPerSec = ROTOR_MAX_DEG_PER_SEC * eased;
+        const deltaRad = THREE.MathUtils.degToRad(currentDegPerSec * dt);
+
+        if (mainRotorObj) {
+          mainRotorObj.rotateY(deltaRad);
+        }
+        if (tailRotorObj) {
+          tailRotorObj.rotateZ(-deltaRad);
+        }
+
+        if (now - lastHudUpdate > 250) {
+          lastHudUpdate = now;
+          updateSequenceStatus();
+        }
+      }
+
       if (!isLookAroundMode && orbitControls.enabled) {
         orbitControls.update();
       }
       renderer.render(scene, activeCamera);
     }
-    animate();
+    requestAnimationFrame(animate);
   </script>
 </body>
 </html>
