@@ -327,7 +327,7 @@
         type: 'button',
         offsetY: -0.022
       },
-      // エンジン始動手順用レバー・スターター・スロットル
+      // エンジン始動・停止手順用レバー・スターター・スロットル
       {
         name: 'L燃料ポンプレバー',
         type: 'timed_toggle',
@@ -496,7 +496,7 @@
     const AXES = ['x', 'y', 'z'];
     let axisIndex = 0; // 初期は X軸
 
-    // エンジン始動手順・ローター回転状態管理
+    // エンジン始動・停止手順・ローター回転状態管理
     const startupState = {
       lStarterPressed: false,
       rStarterPressed: false,
@@ -554,6 +554,21 @@
       };
     }
 
+    // エンジン燃料・スロットルがすべてOFF（0°）に戻っているか確認（停止逆手順用）
+    function checkEnginesAllOff() {
+      const lFuelOff = Math.abs(getSwitchTargetDeg('L燃料ポンプレバー')) < 0.5;
+      const rFuelOff = Math.abs(getSwitchTargetDeg('R燃料ポンプレバー')) < 0.5;
+      const lThrottleOff = Math.abs(getSwitchTargetDeg('L engine throttle')) < 0.5;
+      const rThrottleOff = Math.abs(getSwitchTargetDeg('R engine throttle')) < 0.5;
+      return {
+        lFuelOff,
+        rFuelOff,
+        lThrottleOff,
+        rThrottleOff,
+        allOff: lFuelOff && rFuelOff && lThrottleOff && rThrottleOff
+      };
+    }
+
     // 左右エンジンスロットルが両方アイドリング（-17.05°）に入ったか判定
     function checkEnginesIdleAndStartRotors() {
       const lThrottleIdle = Math.abs(getSwitchTargetDeg('L engine throttle') - (-17.05)) < 0.5;
@@ -565,11 +580,14 @@
           showSwitchHud('左右エンジン アイドル完了 → メイン/テールローター回転開始！', true, false);
         }
       } else {
-        startupState.rotorsActive = false;
+        if (startupState.rotorsActive) {
+          startupState.rotorsActive = false;
+          showSwitchHud('エンジンスロットルOFF → メイン/テールローター減速停止中', true, false);
+        }
       }
     }
 
-    // スイッチに回転角度または押し込み位置を反映（モデルの初期角度をリセットせず保持）
+    // スイッチに回転角度または押し込み位置を反映
     function applyControlTransform(obj, state) {
       if (state.type === 'button' || state.type === 'starter') {
         obj.position.y = state.basePos.y + state.currentOffsetY;
@@ -577,12 +595,15 @@
       }
 
       const axisName = state.fixedAxis || AXES[axisIndex];
-      const rad = THREE.MathUtils.degToRad(state.currentDeg);
-
-      // モデルの元のオイラー角を保持し、指定された回転軸のみ角度を更新（他軸の初期角度はリセットしない）
-      const euler = state.baseEuler.clone();
-      euler[axisName] = rad;
-      obj.quaternion.setFromEuler(euler);
+      const axisVec = new THREE.Vector3(
+        axisName === 'x' ? 1 : 0,
+        axisName === 'y' ? 1 : 0,
+        axisName === 'z' ? 1 : 0
+      );
+      const deltaDeg = state.currentDeg - state.steps[0];
+      const rad = THREE.MathUtils.degToRad(deltaDeg);
+      const rotQuat = new THREE.Quaternion().setFromAxisAngle(axisVec, rad);
+      obj.quaternion.copy(state.baseQuat).multiply(rotQuat);
     }
 
     function findInteractiveSwitchFromHit(hitObject) {
@@ -623,14 +644,58 @@
       return val > 0 ? `+${formatted}` : formatted;
     }
 
-    // スイッチ・ノブ・ボタンを次の段階へ切り替え（始動手順の順序チェック付き）
+    // スイッチ・ノブ・ボタンを次の段階へ切り替え（始動手順＆停止逆手順の順序チェック付き）
     function toggleSwitch(swObj) {
       const state = switchStates.get(swObj);
       if (!state) return;
 
-      // 1. 始動手順の順序バリデーション
+      // 1. 始動手順および停止逆手順の順序バリデーション
       const apu = checkApuReady();
+      const eng = checkEnginesAllOff();
 
+      // --- 停止逆手順のチェック ---
+      // スロットルを戻す前に燃料ポンプレバーをOFFにしようとした場合
+      if (state.seqRole === 'L_FUEL' && state.stateIndex === 1 && !eng.lThrottleOff) {
+        showSwitchHud('エンジン停止は逆手順です：先に L engine throttle を 0° に戻してください', true, true);
+        return;
+      }
+      if (state.seqRole === 'R_FUEL' && state.stateIndex === 1 && !eng.rThrottleOff) {
+        showSwitchHud('エンジン停止は逆手順です：先に R engine throttle を 0° に戻してください', true, true);
+        return;
+      }
+
+      // 燃料ポンプレバーやスロットルを戻す前に APU_CONTR をOFFにしようとした場合
+      if (state.label === 'APU_CONTR' && Math.abs(state.targetDeg - (-24)) < 0.5) {
+        if (!eng.allOff) {
+          showSwitchHud('停止は逆手順です：先に左右スロットルと燃料ポンプレバーを 0° に戻してください', true, true);
+          return;
+        }
+      }
+
+      // APU_CONTR を戻す前に TEST各種 をOFFにしようとした場合
+      if (
+        (state.label === 'APU_TEST' || state.label === 'NO1TEST' || state.label === 'NO2_TEST') &&
+        Math.abs(state.targetDeg - (-24)) < 0.5
+      ) {
+        if (apu.apuContrOn || !eng.allOff) {
+          showSwitchHud('停止は逆手順です：先に APU_CONTR を OFF (0°) にしてください', true, true);
+          return;
+        }
+      }
+
+      // TEST各種 を戻す前に battery Switch をOFFにしようとした場合
+      if (state.label === 'battery Switch' && Math.abs(state.targetDeg - (-24)) < 0.5) {
+        const anyTestOn =
+          Math.abs(getSwitchTargetDeg('APU_TEST') - (-24)) < 0.5 ||
+          Math.abs(getSwitchTargetDeg('NO1TEST') - (-24)) < 0.5 ||
+          Math.abs(getSwitchTargetDeg('NO2_TEST') - (-24)) < 0.5;
+        if (anyTestOn || apu.apuContrOn || !eng.allOff) {
+          showSwitchHud('停止は逆手順です：先に APU/NO1/NO2 TEST を OFF (0°) にしてください', true, true);
+          return;
+        }
+      }
+
+      // --- 始動手順のチェック ---
       if (state.label === 'APU_TEST' || state.label === 'NO1TEST' || state.label === 'NO2_TEST') {
         if (state.stateIndex === 0 && !apu.batOn) {
           showSwitchHud('先に battery Switch を ON (-24°) にしてください', true, true);
@@ -892,7 +957,7 @@
           scene.add(currentModel);
           currentModel.updateMatrixWorld(true);
 
-          // モデル内の全カメラ・操作対象スイッチ・ローターグループを収集（初期角度は一切リセットしない）
+          // モデル内の全カメラ・操作対象スイッチ・ローターグループを収集
           embeddedCameras = [];
           currentModel.traverse((obj) => {
             if (obj.isCamera) {
@@ -906,7 +971,6 @@
             }
             const cfg = matchControlConfig(obj.name);
             if (cfg) {
-              const initEuler = new THREE.Euler().setFromQuaternion(obj.quaternion, 'XYZ');
               switchStates.set(obj, {
                 label: cfg.label,
                 type: cfg.type,
@@ -916,7 +980,6 @@
                 durationSec: cfg.durationSec,
                 seqRole: cfg.seqRole,
                 baseQuat: obj.quaternion.clone(),
-                baseEuler: initEuler,
                 basePos: obj.position.clone(),
                 stateIndex: 0,
                 direction: 1,
@@ -1004,9 +1067,7 @@
       axisIndex = (axisIndex + 1) % AXES.length;
       btnAxis.textContent = `スイッチ軸: ${AXES[axisIndex].toUpperCase()}`;
       switchStates.forEach((state, obj) => {
-        if (state.stateIndex !== 0) {
-          applyControlTransform(obj, state);
-        }
+        applyControlTransform(obj, state);
       });
     });
 
@@ -1066,7 +1127,7 @@
       renderer.setSize(window.innerWidth, window.innerHeight);
     });
 
-    // 描画ループ（デルタ時間ベースのアニメーション＆ローター回転）
+    // 描画ループ（デルタ時間ベースのアニメーション＆ローター加速・減速回転）
     const clock = new THREE.Clock();
 
     function animate() {
@@ -1118,13 +1179,18 @@
         }
       });
 
-      // メインローター(+Y) & テールローター(-X) の回転処理
+      // メインローター(+Y) & テールローター(-X) の加速・減速回転処理
       if (startupState.rotorsActive) {
         startupState.rotorElapsedSec = Math.min(
           startupState.spoolUpSec,
           startupState.rotorElapsedSec + dt
         );
-        // 0 -> 1 の進行率をゆっくり立ち上がるカーブ（2乗イーズイン）で計算し、65秒かけて1010°/秒へ到達
+      } else if (startupState.rotorElapsedSec > 0) {
+        // 停止時は徐々に回転が落ちて停止する（スピンダウン）
+        startupState.rotorElapsedSec = Math.max(0, startupState.rotorElapsedSec - dt * 1.2);
+      }
+
+      if (startupState.rotorElapsedSec > 0) {
         const progress = startupState.rotorElapsedSec / startupState.spoolUpSec;
         const speedCurve = progress * progress;
         const currentDegPerSec = startupState.targetDegPerSec * speedCurve;
@@ -1138,11 +1204,14 @@
         }
 
         const pct = Math.round(speedCurve * 100);
+        const modeTitle = startupState.rotorsActive ? 'ROTOR SPOOL-UP' : 'ROTOR SPIN-DOWN';
         rotorHud.style.display = 'block';
         rotorHud.innerHTML =
-          `<strong>ROTOR SPOOL-UP</strong><br>` +
+          `<strong>${modeTitle}</strong><br>` +
           `回転速度: ${currentDegPerSec.toFixed(1)}° / 秒 (${pct}%)<br>` +
           `経過: ${startupState.rotorElapsedSec.toFixed(1)}秒 / ${startupState.spoolUpSec}秒`;
+      } else {
+        rotorHud.style.display = 'none';
       }
 
       if (!isLookAroundMode && orbitControls.enabled) {
