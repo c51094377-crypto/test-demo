@@ -569,7 +569,7 @@
       }
     }
 
-    // スイッチに回転角度または押し込み位置を反映
+    // スイッチに回転角度または押し込み位置を反映（モデルの初期角度をリセットせず保持）
     function applyControlTransform(obj, state) {
       if (state.type === 'button' || state.type === 'starter') {
         obj.position.y = state.basePos.y + state.currentOffsetY;
@@ -577,15 +577,12 @@
       }
 
       const axisName = state.fixedAxis || AXES[axisIndex];
-      const axisVec = new THREE.Vector3(
-        axisName === 'x' ? 1 : 0,
-        axisName === 'y' ? 1 : 0,
-        axisName === 'z' ? 1 : 0
-      );
-      const deltaDeg = state.currentDeg - state.steps[0];
-      const rad = THREE.MathUtils.degToRad(deltaDeg);
-      const rotQuat = new THREE.Quaternion().setFromAxisAngle(axisVec, rad);
-      obj.quaternion.copy(state.baseQuat).multiply(rotQuat);
+      const rad = THREE.MathUtils.degToRad(state.currentDeg);
+
+      // モデルの元のオイラー角を保持し、指定された回転軸のみ角度を更新（他軸の初期角度はリセットしない）
+      const euler = state.baseEuler.clone();
+      euler[axisName] = rad;
+      obj.quaternion.setFromEuler(euler);
     }
 
     function findInteractiveSwitchFromHit(hitObject) {
@@ -895,7 +892,7 @@
           scene.add(currentModel);
           currentModel.updateMatrixWorld(true);
 
-          // モデル内の全カメラ・操作対象スイッチ・ローターグループを収集
+          // モデル内の全カメラ・操作対象スイッチ・ローターグループを収集（初期角度は一切リセットしない）
           embeddedCameras = [];
           currentModel.traverse((obj) => {
             if (obj.isCamera) {
@@ -909,6 +906,7 @@
             }
             const cfg = matchControlConfig(obj.name);
             if (cfg) {
+              const initEuler = new THREE.Euler().setFromQuaternion(obj.quaternion, 'XYZ');
               switchStates.set(obj, {
                 label: cfg.label,
                 type: cfg.type,
@@ -918,6 +916,7 @@
                 durationSec: cfg.durationSec,
                 seqRole: cfg.seqRole,
                 baseQuat: obj.quaternion.clone(),
+                baseEuler: initEuler,
                 basePos: obj.position.clone(),
                 stateIndex: 0,
                 direction: 1,
@@ -1005,7 +1004,9 @@
       axisIndex = (axisIndex + 1) % AXES.length;
       btnAxis.textContent = `スイッチ軸: ${AXES[axisIndex].toUpperCase()}`;
       switchStates.forEach((state, obj) => {
-        applyControlTransform(obj, state);
+        if (state.stateIndex !== 0) {
+          applyControlTransform(obj, state);
+        }
       });
     });
 
